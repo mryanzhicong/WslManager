@@ -1,0 +1,7 @@
+/.cache/
+/dist/
+/build-tmp-*/
+**/bin/
+**/obj/
+/.vs/
+*.user

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- The current SDK SourceLink provider rejects SHA-256 Git commit IDs. -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>WslManager.Tests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="../src/WslManager.csproj" /></ItemGroup>
+</Project>

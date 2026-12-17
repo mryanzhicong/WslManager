@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- The current SDK SourceLink provider rejects SHA-256 Git commit IDs. -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>WslManager</AssemblyName>
+    <RootNamespace>WslManager</RootNamespace>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <StartupObject>WslManager.Program</StartupObject>
+    <ApplicationIcon>UI\WslManager.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="UI\WslManager.ico" />
+  </ItemGroup>
+</Project>
