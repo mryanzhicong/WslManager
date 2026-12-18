@@ -179,7 +179,7 @@
                     <Button x:Name="RefreshButton" Content="刷新" Margin="0,0,6,0" ToolTip="立即查询，平时每 5 秒自动刷新"/><Button x:Name="LogButton" Content="日志"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Image x:Name="BrandIcon" Width="24" Height="24" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                    <Image x:Name="BrandIcon" Width="24" Height="24" Margin="0,0,8,0" VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"/>
                     <TextBlock Style="{StaticResource SectionTitle}" VerticalAlignment="Center"><Run Text="WSL Manager"/><Run x:Name="WslTypeText" FontWeight="Normal" Foreground="{DynamicResource TextSecondary}"/></TextBlock>
                 </StackPanel>
                 <TextBlock x:Name="DetailHint" Grid.Column="1" Margin="14,0,16,0" VerticalAlignment="Center" TextAlignment="Right" Foreground="{DynamicResource TextSecondary}" FontSize="12" TextTrimming="CharacterEllipsis"/>
