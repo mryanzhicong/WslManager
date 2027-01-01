@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <Version>1.1.0</Version>
+    <Authors>yanzhicong</Authors>
+    <Product>WSL Manager</Product>
+    <Copyright>© 2026~2027 yanzhicong</Copyright>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+</Project>

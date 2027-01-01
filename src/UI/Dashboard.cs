@@ -18,12 +18,13 @@ namespace WslManager.UI;
 
 public partial class Dashboard : Window
 {
-    private sealed record Row(Distribution Item, string StateLabel, Brush StateColor, RuntimeDisplay Runtime, int ModeIndex,
+    private sealed record Row(Distribution Item, string StateLabel, Brush StateColor, RuntimeDisplay Runtime, IpDisplay Ip, string DiskLabel, int ModeIndex,
         bool CanEdit, bool CanStart, bool CanStop, bool TakeOver)
     {
         public string Name => Item.Name;
         public string VersionLabel => Item.Version is int version ? $"WSL {version}" : "—";
-        public string NameTooltip => $"{Name} · {VersionLabel}";
+        public string NameTooltip => $"点击复制名称（{Name} · {VersionLabel}）";
+        public string DiskTooltip => DiskLabel == "—" ? "点击打开安装位置" : $"点击打开安装位置（虚拟磁盘：{DiskLabel}）";
         public bool CanOpenTerminal => CanStop;
         public string StartLabel => TakeOver ? "转为常驻" : "启动";
         public string StartHint => TakeOver
@@ -34,12 +35,18 @@ public partial class Dashboard : Window
             : "在可见终端中启动，关闭最后一个会话后由 WSL 决定是否继续运行。";
     }
 
+    private enum StatusKind { Idle, Working, Success, Error }
+    private enum ActiveView { Home, Log, Settings }
+
     private static readonly Brush RunningBrush = new SolidColorBrush(Color.FromRgb(22, 163, 74));
     private static readonly Brush StoppedBrush = new SolidColorBrush(Color.FromRgb(110, 118, 129));
+    private static readonly Brush WorkingBrush = new SolidColorBrush(Color.FromRgb(37, 99, 235));
+    private static readonly Brush ErrorBrush = new SolidColorBrush(Color.FromRgb(220, 38, 38));
 
     private readonly Settings settings;
     private readonly Discovery discovery;
     private readonly RuntimeProbe runtimeProbe;
+    private readonly DistributionAccess access;
     private readonly Engine engine;
     private readonly KeepAlive keepAlive = new();
     private readonly OperationLog log = new();
@@ -49,20 +56,27 @@ public partial class Dashboard : Window
     private readonly Dictionary<string, string> busy = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (string? RegistrationId, RuntimeDisplay Display)> runtimes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Task> runtimeTasks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string? RegistrationId, IpDisplay Display)> ips = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task> ipTasks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> diskSizes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Forms.NotifyIcon tray;
     private readonly StatusIcon statusIcons = new();
     private IReadOnlyList<Distribution> items = Array.Empty<Distribution>();
-    private bool refreshing, updating, exiting, exitPending, initialized, queryFailed, stoppingAll;
+    private bool refreshing, updating, exiting, exitPending, initialized, queryFailed, stoppingAll, importing;
     private bool trayMenuDirty = true;
     private string? lastError;
     private string? operationMessage;
+    private StatusKind operationKind;
+    private ActiveView currentView;
     internal Dashboard(Settings settings, string? initialError)
     {
         this.settings = settings;
         operationMessage = initialError;
+        operationKind = initialError == null ? StatusKind.Idle : StatusKind.Error;
         var client = new WslClient();
         discovery = new Discovery(client);
         runtimeProbe = new RuntimeProbe(client);
+        access = new DistributionAccess(client);
         engine = new Engine(client, discovery, keepAlive, new Terminal(), log);
         InitializeComponent();
         Icon = BitmapFrame.Create(new Uri("pack://application:,,,/WslManager;component/UI/WslManager.ico"));
@@ -81,7 +95,7 @@ public partial class Dashboard : Window
         { WindowStartupLocation = WindowStartupLocation.Manual; Left = left; Top = top; }
         tray = new Forms.NotifyIcon { Icon = statusIcons.Stopped, Text = "WSL Manager", Visible = true };
         tray.DoubleClick += (_, _) => Dispatcher.Invoke(ShowWindow);
-        ThemeBox.SelectedIndex = settings.Theme;
+        SyncThemeButtons();
         TrayBox.IsChecked = settings.Tray;
         Theme.Apply(this, settings.Theme);
         SourceInitialized += (_, _) => Theme.Apply(this, settings.Theme);
@@ -96,14 +110,21 @@ public partial class Dashboard : Window
         };
         timer.Tick += async (_, _) => await Refresh();
         runtimeTimer.Tick += (_, _) => { foreach (var entry in runtimes.Values) entry.Display.Tick(); };
-        statusTimer.Tick += (_, _) => { statusTimer.Stop(); operationMessage = null; UpdateHint(); };
+        statusTimer.Tick += (_, _) => { statusTimer.Stop(); operationMessage = null; operationKind = StatusKind.Idle; UpdateHint(); };
+        ImportButton.Click += async (_, _) => await ImportDistribution();
         RefreshButton.Click += async (_, _) => await Refresh(manual: true);
         StopAllButton.Click += async (_, _) => await StopAll();
-        LogButton.Click += (_, _) => ToggleLog();
+        LogButton.Click += (_, _) => ShowView(currentView == ActiveView.Log ? ActiveView.Home : ActiveView.Log);
+        SettingsButton.Click += (_, _) => ShowView(currentView == ActiveView.Settings ? ActiveView.Home : ActiveView.Settings);
+        SettingsPathText.Text = Settings.DirectoryPath;
+        AboutText.Text = AppInfo.AboutText;
+        OpenConfigDirButton.Click += (_, _) => { try { Directory.CreateDirectory(Settings.DirectoryPath); Process.Start(new ProcessStartInfo(Settings.DirectoryPath) { UseShellExecute = true }); } catch (Exception ex) { Notify(ex.Message); } };
         LogNames.SelectionChanged += (_, _) => RefreshLog();
         CopyLogButton.Click += (_, _) => { try { if (!string.IsNullOrEmpty(LogText.Text)) Clipboard.SetText(LogText.Text); } catch (Exception ex) { Notify(ex.Message); } };
         OpenLogDirButton.Click += (_, _) => { try { Directory.CreateDirectory(OperationLog.DirectoryPath); Process.Start(new ProcessStartInfo(OperationLog.DirectoryPath) { UseShellExecute = true }); } catch (Exception ex) { Notify(ex.Message); } };
-        ThemeBox.SelectionChanged += (_, _) => { settings.Theme = ThemeBox.SelectedIndex; Theme.Apply(this, settings.Theme); Persist(); };
+        ThemeSystem.Click += (_, _) => SelectTheme(0);
+        ThemeLight.Click += (_, _) => SelectTheme(1);
+        ThemeDark.Click += (_, _) => SelectTheme(2);
         TrayBox.Click += (_, _) => { settings.Tray = TrayBox.IsChecked == true; Persist(); };
         ExitButton.Click += async (_, _) => await RequestExit();
         Closing += OnClosing;
@@ -115,9 +136,24 @@ public partial class Dashboard : Window
     private void SystemThemeChanged(object sender, UserPreferenceChangedEventArgs e)
     { if (settings.Theme == 0) Dispatcher.BeginInvoke(() => Theme.Apply(this, 0)); }
 
+    private void SyncThemeButtons()
+    {
+        ThemeSystem.IsChecked = settings.Theme == 0;
+        ThemeLight.IsChecked = settings.Theme == 1;
+        ThemeDark.IsChecked = settings.Theme == 2;
+    }
+
+    private void SelectTheme(int choice)
+    {
+        if (settings.Theme == choice) return;
+        settings.Theme = choice;
+        Theme.Apply(this, settings.Theme);
+        Persist();
+    }
+
     private void Notify(string message)
     {
-        SetStatus(message);
+        SetStatus(message, kind: StatusKind.Error);
         if (!IsVisible) { tray.BalloonTipTitle = "WSL Manager"; tray.BalloonTipText = message; tray.ShowBalloonTip(4000); }
     }
 
@@ -135,7 +171,14 @@ public partial class Dashboard : Window
         {
             var snapshot = await discovery.QueryAsync();
             if (exiting) return;
+            var sizes = await Task.Run(() => snapshot.ToDictionary(
+                d => d.Name,
+                d => DistributionAccess.TryReadDiskSize(d) is long bytes ? DistributionTransfer.FormatBytes(bytes) : "—",
+                StringComparer.OrdinalIgnoreCase));
+            if (exiting) return;
             items = snapshot;
+            diskSizes.Clear();
+            foreach (var pair in sizes) diskSizes[pair.Key] = pair.Value;
             engine.Observe(items);
             queryFailed = false;
             lastError = null;
@@ -151,7 +194,7 @@ public partial class Dashboard : Window
         finally
         {
             refreshing = false;
-            if (!exiting) { ReconcileRuntimes(manual); Render(); }
+            if (!exiting) { ReconcileRuntimes(manual); ReconcileIps(manual); Render(); }
         }
     }
 
@@ -161,6 +204,16 @@ public partial class Dashboard : Window
         {
             entry = (d.RegistrationId, new RuntimeDisplay());
             runtimes[d.Name] = entry;
+        }
+        return entry.Display;
+    }
+
+    private IpDisplay IpFor(Distribution d)
+    {
+        if (!ips.TryGetValue(d.Name, out var entry) || entry.RegistrationId != d.RegistrationId)
+        {
+            entry = (d.RegistrationId, new IpDisplay());
+            ips[d.Name] = entry;
         }
         return entry.Display;
     }
@@ -183,12 +236,38 @@ public partial class Dashboard : Window
         }
     }
 
+    private void ReconcileIps(bool manual)
+    {
+        foreach (string missing in ips.Keys.Where(name => !items.Any(d => string.Equals(name, d.Name, StringComparison.OrdinalIgnoreCase))).ToArray())
+        {
+            ips[missing].Display.Reset();
+            ips.Remove(missing);
+            ipTasks.Remove(missing);
+        }
+        foreach (var d in items)
+        {
+            var ip = IpFor(d);
+            if (d.State != DistributionState.Running) { ip.Reset(); continue; }
+            if (exitPending || stoppingAll || busy.ContainsKey(d.Name) || (ipTasks.TryGetValue(d.Name, out var task) && !task.IsCompleted)) continue;
+            if (ip.BeginSample(manual) is int generation)
+                ipTasks[d.Name] = ReadIp(d.Name, ip, generation);
+        }
+    }
+
     private async Task ReadRuntime(string name, RuntimeDisplay runtime, int generation)
     {
         double? elapsed = null;
         try { elapsed = await runtimeProbe.QueryAsync(name); }
         catch (Exception) { }
         runtime.Complete(generation, elapsed);
+    }
+
+    private async Task ReadIp(string name, IpDisplay ip, int generation)
+    {
+        string? address = null;
+        try { address = await access.TryReadAddressIfRunning(name); }
+        catch (Exception) { }
+        ip.Complete(generation, address);
     }
 
     private Row MakeRow(Distribution d)
@@ -208,7 +287,8 @@ public partial class Dashboard : Window
         bool takeOver = d.State == DistributionState.Running && !resident;
         bool canStart = idle && (d.State != DistributionState.Running || takeOver);
         bool canStop = idle && d.State == DistributionState.Running;
-        return new Row(d, stateLabel, color, RuntimeFor(d), (int)preferences.Mode, idle, canStart, canStop, takeOver);
+        string diskLabel = diskSizes.TryGetValue(d.Name, out string? size) ? size : "—";
+        return new Row(d, stateLabel, color, RuntimeFor(d), IpFor(d), diskLabel, (int)preferences.Mode, idle, canStart, canStop, takeOver);
     }
 
     private void Render()
@@ -228,9 +308,10 @@ public partial class Dashboard : Window
         EmptyText.Text = lastError ?? "未发现 WSL 发行版";
         string count = queryFailed ? "状态查询失败" : $"{items.Count} 个发行版 · {items.Count(d => d.State == DistributionState.Running)} 个运行中";
         if (CountText.Text != count) CountText.Text = count;
+        ImportButton.IsEnabled = !importing && !stoppingAll && !exitPending;
         StopAllButton.IsEnabled = CanStopAll;
         RefreshButton.IsEnabled = !stoppingAll;
-        ExitButton.IsEnabled = !stoppingAll && !exitPending;
+        ExitButton.IsEnabled = !importing && !stoppingAll && !exitPending;
         string versions = string.Join(" / ", items.Where(d => d.Version != null).Select(d => d.Version!.Value).Distinct().OrderBy(v => v));
         WslTypeText.Text = versions.Length == 0 ? "" : "   WSL " + versions;
         var icon = items.Any(d => d.State == DistributionState.Running) ? statusIcons.Running : statusIcons.Stopped;
@@ -246,14 +327,24 @@ public partial class Dashboard : Window
 
     private void UpdateHint()
     {
-        string hint = lastError ?? operationMessage ?? "";
-        if (DetailHint.Text != hint) { DetailHint.Text = hint; DetailHint.ToolTip = hint; }
+        string? active = lastError ?? operationMessage;
+        StatusKind kind = lastError != null ? StatusKind.Error : active == null ? StatusKind.Idle : operationKind;
+        string hint = active ?? "就绪";
+        if (DetailHint.Text != hint) { DetailHint.Text = hint; DetailHint.ToolTip = active; }
+        StatusDot.Visibility = kind == StatusKind.Idle ? Visibility.Collapsed : Visibility.Visible;
+        StatusDot.Fill = kind switch
+        {
+            StatusKind.Success => RunningBrush,
+            StatusKind.Error => ErrorBrush,
+            _ => WorkingBrush
+        };
     }
 
-    private void SetStatus(string message, bool transient = false)
+    private void SetStatus(string message, bool transient = false, StatusKind? kind = null)
     {
         statusTimer.Stop();
         operationMessage = message;
+        operationKind = kind ?? (transient ? StatusKind.Success : StatusKind.Working);
         UpdateHint();
         if (transient) statusTimer.Start();
     }
@@ -291,7 +382,131 @@ public partial class Dashboard : Window
 
     private async void RowFolder(object sender, RoutedEventArgs e) => await RowOperation(sender, Operation.Folder);
     private async void RowInstallation(object sender, RoutedEventArgs e) => await RowOperation(sender, Operation.Installation);
-    private async void RowCopyIp(object sender, RoutedEventArgs e) => await RowOperation(sender, Operation.CopyIp);
+    private void RowCopyName(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: Row row }) return;
+        Distributions.SelectedItem = row;
+        try
+        {
+            Clipboard.SetText(row.Name);
+            SetStatus($"已复制名称：{row.Name}", true);
+        }
+        catch (Exception ex) { Notify($"复制名称失败：{ex.Message}"); }
+    }
+
+    private void RowCopyIpDirect(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: Row row } || !row.Ip.HasIp) return;
+        Distributions.SelectedItem = row;
+        try
+        {
+            Clipboard.SetText(row.Ip.Text);
+            log.Write(row.Name, "已复制 IP 地址");
+            SetStatus($"{row.Name}：已复制 {row.Ip.Text}", true);
+        }
+        catch (Exception ex) { Notify($"{row.Name}：复制 IP 失败：{ex.Message}"); }
+    }
+
+    private async void RowExport(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: Row row }) return;
+        Distributions.SelectedItem = row;
+        await ExportDistribution(row.Item);
+    }
+
+    private async void RowDelete(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: Row row }) return;
+        Distributions.SelectedItem = row;
+        await DeleteDistribution(row);
+    }
+
+    private async Task DeleteDistribution(Row row)
+    {
+        var d = row.Item;
+        if (busy.ContainsKey(d.Name) || queryFailed || exitPending || stoppingAll) return;
+        var dialog = new DeleteDialog(this, d, row.DiskLabel, settings.Theme);
+        if (dialog.ShowDialog() != true) return;
+
+        busy[d.Name] = "删除中";
+        SetStatus($"{d.Name}：正在删除…");
+        Render();
+        try
+        {
+            if (runtimeTasks.TryGetValue(d.Name, out var sample)) await sample;
+            if (ipTasks.TryGetValue(d.Name, out var ipSample)) await ipSample;
+            RuntimeFor(d).Reset();
+            IpFor(d).Reset();
+            await engine.DeleteAsync(d.Name);
+            SetStatus($"{d.Name}：已删除", true);
+        }
+        catch (Exception ex) { Notify($"{d.Name}：删除失败：{ex.Message}"); }
+        finally { busy.Remove(d.Name); while (refreshing) await Task.Delay(50); await Refresh(); Render(); }
+    }
+
+    private async Task ExportDistribution(Distribution d)
+    {
+        if (busy.ContainsKey(d.Name) || queryFailed || exitPending || stoppingAll) return;
+        var dialog = new SaveFileDialog
+        {
+            Title = $"导出 {d.Name}",
+            FileName = $"{d.Name}-{DateTime.Now:yyyyMMdd}",
+            DefaultExt = ".tar",
+            AddExtension = true,
+            OverwritePrompt = true,
+            Filter = d.Version == 1
+                ? "TAR 归档 (*.tar)|*.tar"
+                : "TAR 归档 (*.tar)|*.tar|WSL 2 虚拟磁盘 (*.vhdx)|*.vhdx"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        string destination = dialog.FileName;
+        if (d.State == DistributionState.Running && MessageBox.Show(this,
+            $"导出前需要先停止 {d.Name}，这将结束该发行版内正在运行的程序。\n\n确定继续导出吗？",
+            "导出发行版", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+
+        busy[d.Name] = "导出中";
+        SetStatus($"{d.Name}：正在导出到 {Path.GetFileName(destination)}…");
+        Render();
+        try
+        {
+            if (runtimeTasks.TryGetValue(d.Name, out var sample)) await sample;
+            if (ipTasks.TryGetValue(d.Name, out var ipSample)) await ipSample;
+            if (d.State == DistributionState.Running) { RuntimeFor(d).Reset(); IpFor(d).Reset(); }
+            long? size = await engine.ExportAsync(d.Name, destination);
+            string summary = size is long bytes ? $"导出成功（{DistributionTransfer.FormatBytes(bytes)}）" : "导出成功";
+            SetStatus($"{d.Name}：{summary}", true);
+        }
+        catch (Exception ex) { Notify($"{d.Name}：导出失败：{ex.Message}"); }
+        finally { busy.Remove(d.Name); while (refreshing) await Task.Delay(50); await Refresh(); Render(); }
+    }
+
+    private async Task ImportDistribution()
+    {
+        if (importing || stoppingAll || exitPending) return;
+        var dialog = new ImportDialog(this, items, settings.Theme);
+        if (dialog.ShowDialog() != true) return;
+        string name = dialog.DistributionName;
+        string installDir = dialog.InstallDirectory;
+        string sourceFile = dialog.SourceFilePath;
+
+        importing = true;
+        SetStatus($"正在导入 {name}…");
+        Render();
+        try
+        {
+            await engine.ImportAsync(name, installDir, sourceFile);
+            while (refreshing) await Task.Delay(50);
+            await Refresh();
+            ShowView(ActiveView.Home);
+            if (Distributions.ItemsSource is IEnumerable<Row> rows &&
+                rows.FirstOrDefault(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase)) is Row imported)
+                Distributions.SelectedItem = imported;
+            SetStatus($"{name}：导入成功", true);
+        }
+        catch (Exception ex) { Notify($"{name}：导入失败：{ex.Message}"); }
+        finally { importing = false; Render(); }
+    }
 
     private async Task Perform(Distribution d, Operation operation)
     {
@@ -306,7 +521,12 @@ public partial class Dashboard : Window
         try
         {
             if (runtimeTasks.TryGetValue(d.Name, out var sample)) await sample;
-            if (operation == Operation.Restart || (operation == Operation.Start && !takingOver)) RuntimeFor(d).Reset();
+            if (ipTasks.TryGetValue(d.Name, out var ipSample)) await ipSample;
+            if (operation is Operation.Stop or Operation.Restart || (operation == Operation.Start && !takingOver))
+            {
+                RuntimeFor(d).Reset();
+                IpFor(d).Reset();
+            }
             var preferences = settings.For(d);
             var mode = takingOver ? StartMode.Background : preferences.Mode;
             string? result = await engine.Execute(d.Name, operation, mode);
@@ -317,6 +537,7 @@ public partial class Dashboard : Window
             }
             if (operation == Operation.CopyIp && result != null)
             {
+                IpFor(d).Update(result);
                 Clipboard.SetText(result);
                 log.Write(d.Name, "已复制 IP 地址");
                 SetStatus($"{d.Name}：已复制 {result}", true);
@@ -331,13 +552,20 @@ public partial class Dashboard : Window
         finally { busy.Remove(d.Name); await Refresh(); Render(); }
     }
 
-    private void ToggleLog()
+    private void ShowView(ActiveView view)
     {
-        bool show = LogView.Visibility != Visibility.Visible;
-        LogView.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        HomeView.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
-        LogButton.Content = show ? "返回主页" : "日志";
-        if (show) { UpdateLogNames(); if (Selected != null) LogNames.SelectedItem = Selected.Name; RefreshLog(); }
+        currentView = view;
+        HomeView.Visibility = view == ActiveView.Home ? Visibility.Visible : Visibility.Collapsed;
+        LogView.Visibility = view == ActiveView.Log ? Visibility.Visible : Visibility.Collapsed;
+        SettingsView.Visibility = view == ActiveView.Settings ? Visibility.Visible : Visibility.Collapsed;
+        LogButton.Content = view == ActiveView.Log ? "返回主页" : "日志";
+        SettingsButton.Content = view == ActiveView.Settings ? "返回主页" : "设置";
+        if (view == ActiveView.Log)
+        {
+            UpdateLogNames();
+            if (Selected != null) LogNames.SelectedItem = Selected.Name;
+            RefreshLog();
+        }
     }
 
     private void UpdateLogNames()
@@ -370,6 +598,9 @@ public partial class Dashboard : Window
                 item.Click += (_, _) => Dispatcher.InvokeAsync(async () => { if (op is Operation.Stop or Operation.Restart) ShowWindow(); await Perform(d, op); });
                 sub.DropDownItems.Add(item);
             }
+            var exportItem = new Forms.ToolStripMenuItem("导出…") { Enabled = row.CanEdit };
+            exportItem.Click += (_, _) => Dispatcher.InvokeAsync(async () => { ShowWindow(); await ExportDistribution(d); });
+            sub.DropDownItems.Add(exportItem);
             menu.Items.Add(sub);
         }
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -381,7 +612,7 @@ public partial class Dashboard : Window
     }
 
     private void ShowWindow() { Show(); if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; Activate(); }
-    private bool CanStopAll => !stoppingAll && !exitPending && !queryFailed &&
+    private bool CanStopAll => !importing && !stoppingAll && !exitPending && !queryFailed &&
         busy.Count == 0 && items.Any(d => d.State == DistributionState.Running);
 
     private async Task StopAll()
@@ -406,7 +637,7 @@ public partial class Dashboard : Window
                 "全部停止", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
 
             SetStatus($"正在停止 {targets.Length} 个发行版…");
-            await Task.WhenAll(runtimeTasks.Values.ToArray());
+            await Task.WhenAll(runtimeTasks.Values.Concat(ipTasks.Values).ToArray());
             var errors = new List<string>();
             foreach (var distribution in targets)
             {
@@ -429,14 +660,14 @@ public partial class Dashboard : Window
     private async Task RequestExit()
     {
         if (exiting || exitPending) return;
-        if (stoppingAll || busy.Count != 0) { Notify("发行版操作进行中，请稍后退出。"); return; }
+        if (importing || stoppingAll || busy.Count != 0) { Notify("发行版操作进行中，请稍后退出。"); return; }
         exitPending = true;
         timer.Stop();
         ExitButton.IsEnabled = false;
         Render();
         try
         {
-            await Task.WhenAll(runtimeTasks.Values);
+            await Task.WhenAll(runtimeTasks.Values.Concat(ipTasks.Values).ToArray());
             var managed = await engine.ManagedForExit();
             if (managed.Count != 0)
             {
@@ -481,6 +712,7 @@ public partial class Dashboard : Window
             items = items.Select(d => string.Equals(d.Name, distribution.Name, StringComparison.OrdinalIgnoreCase)
                 ? d with { State = DistributionState.Stopped } : d).ToArray();
             RuntimeFor(distribution).Reset();
+            IpFor(distribution).Reset();
             return null;
         }
         catch (Exception ex) { return $"{distribution.Name}：{ex.Message}"; }

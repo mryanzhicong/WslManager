@@ -19,6 +19,8 @@ internal sealed record CommandResult(int ExitCode, string Output, string Error)
 internal interface IWslClient
 {
     Task<CommandResult> RunAsync(params string[] arguments);
+    Task<CommandResult> RunAsync(TimeSpan? timeout, CancellationToken cancellationToken, params string[] arguments) =>
+        RunAsync(arguments);
 }
 
 internal sealed class WslClient : IWslClient
@@ -51,19 +53,31 @@ internal sealed class WslClient : IWslClient
         return Encoding.UTF8.GetString(bytes).TrimStart('\ufeff');
     }
 
-    public async Task<CommandResult> RunAsync(params string[] arguments)
+    public Task<CommandResult> RunAsync(params string[] arguments) =>
+        RunAsync(TimeSpan.FromSeconds(25), CancellationToken.None, arguments);
+
+    public async Task<CommandResult> RunAsync(TimeSpan? timeout, CancellationToken cancellationToken, params string[] arguments)
     {
         using var process = Process.Start(Hidden(arguments)) ?? throw new InvalidOperationException("无法启动 WSL。");
         using var output = new MemoryStream();
         using var error = new MemoryStream();
-        Task readOut = process.StandardOutput.BaseStream.CopyToAsync(output);
-        Task readErr = process.StandardError.BaseStream.CopyToAsync(error);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-        try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException)
+        Task readOut = process.StandardOutput.BaseStream.CopyToAsync(output, cancellationToken);
+        Task readErr = process.StandardError.BaseStream.CopyToAsync(error, cancellationToken);
+        using var linked = timeout.HasValue
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (timeout.HasValue) linked!.CancelAfter(timeout.Value);
+        CancellationToken waitToken = linked?.Token ?? cancellationToken;
+        try { await process.WaitForExitAsync(waitToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             if (!process.HasExited) process.Kill();
             throw new TimeoutException("WSL 命令超时，请刷新状态后重试。");
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited) process.Kill();
+            throw;
         }
         await Task.WhenAll(readOut, readErr).ConfigureAwait(false);
         return new CommandResult(process.ExitCode, Decode(output.ToArray()), Decode(error.ToArray()));

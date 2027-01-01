@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -128,6 +129,95 @@ internal sealed class Engine(IWslClient client, Discovery discovery, IKeepAlive 
             return result;
         }
         catch (Exception ex) { log.Write(name, label + "失败：" + ex.Message); throw; }
+        finally { gate.Release(); }
+    }
+
+    internal async Task<long?> ExportAsync(string name, string destinationPath, CancellationToken cancellationToken = default)
+    {
+        var gate = locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+        if (!await gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException("该发行版正在执行其他操作。");
+        try
+        {
+            var current = await Find(name).ConfigureAwait(false);
+            string[] arguments = DistributionTransfer.BuildExportArguments(name, destinationPath, current.Version);
+            string? directory = Path.GetDirectoryName(destinationPath);
+            if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+            log.Write(name, "开始导出：" + destinationPath);
+            if (current.State != DistributionState.Stopped)
+            {
+                await Stop(name).ConfigureAwait(false);
+                started.TryRemove(name, out _);
+            }
+            var result = await client.RunAsync(null, cancellationToken, arguments).ConfigureAwait(false);
+            result.EnsureSuccess();
+            long? size = File.Exists(destinationPath) ? new FileInfo(destinationPath).Length : null;
+            string detail = size is long bytes ? $"{destinationPath}（{DistributionTransfer.FormatBytes(bytes)}）" : destinationPath;
+            log.Write(name, "导出成功：" + detail);
+            return size;
+        }
+        catch (Exception ex) { log.Write(name, "导出失败：" + ex.Message); throw; }
+        finally { gate.Release(); }
+    }
+
+    internal async Task DeleteAsync(string name, CancellationToken cancellationToken = default)
+    {
+        var gate = locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+        if (!await gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException("该发行版正在执行其他操作。");
+        try
+        {
+            var current = await Find(name).ConfigureAwait(false);
+            log.Write(name, "开始删除");
+            if (current.State != DistributionState.Stopped)
+            {
+                await Stop(name).ConfigureAwait(false);
+                started.TryRemove(name, out _);
+            }
+            var result = await client.RunAsync(null, cancellationToken, "--unregister", name).ConfigureAwait(false);
+            result.EnsureSuccess();
+            started.TryRemove(name, out _);
+            log.Write(name, "删除成功");
+        }
+        catch (Exception ex) { log.Write(name, "删除失败：" + ex.Message); throw; }
+        finally { gate.Release(); }
+    }
+
+    internal async Task ImportAsync(string name, string installDirectory, string sourceFilePath, CancellationToken cancellationToken = default)
+    {
+        string targetName = name.Trim();
+        string targetDir = installDirectory.Trim();
+        string source = sourceFilePath.Trim();
+        if (!File.Exists(source)) throw new FileNotFoundException("找不到指定的备份文件：" + source, source);
+        if (DistributionTransfer.ValidateImportTarget(targetDir) is string dirError)
+            throw new InvalidOperationException(dirError);
+        var existing = await discovery.QueryAsync().ConfigureAwait(false);
+        if (DistributionTransfer.ValidateDistributionName(targetName, existing.Select(d => d.Name)) is string nameError)
+            throw new InvalidOperationException(nameError);
+
+        var gate = locks.GetOrAdd(targetName, _ => new SemaphoreSlim(1, 1));
+        if (!await gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException("该发行版正在执行其他操作。");
+        bool createdDir = !Directory.Exists(targetDir);
+        try
+        {
+            Directory.CreateDirectory(targetDir);
+            string[] arguments = DistributionTransfer.BuildImportArguments(targetName, targetDir, source);
+            log.Write(targetName, $"开始导入：{source} -> {targetDir}");
+            var result = await client.RunAsync(null, cancellationToken, arguments).ConfigureAwait(false);
+            result.EnsureSuccess();
+            log.Write(targetName, "导入成功：" + targetDir);
+        }
+        catch (Exception ex)
+        {
+            if (createdDir && Directory.Exists(targetDir))
+            {
+                try { if (!Directory.EnumerateFileSystemEntries(targetDir).Any()) Directory.Delete(targetDir); }
+                catch (Exception) { }
+            }
+            log.Write(targetName, "导入失败：" + ex.Message);
+            throw;
+        }
         finally { gate.Release(); }
     }
 }

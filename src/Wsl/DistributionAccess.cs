@@ -48,6 +48,27 @@ internal sealed class DistributionAccess(IWslClient client)
         return path;
     }
 
+    internal static long? ReadDiskSizeFromDirectory(string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return null;
+        string primary = Path.Combine(directory, "ext4.vhdx");
+        if (File.Exists(primary)) return new FileInfo(primary).Length;
+        long total = 0;
+        bool found = false;
+        foreach (string vhd in Directory.EnumerateFiles(directory, "*.vhdx", SearchOption.TopDirectoryOnly))
+        {
+            total += new FileInfo(vhd).Length;
+            found = true;
+        }
+        return found ? total : null;
+    }
+
+    internal static long? TryReadDiskSize(Distribution distribution)
+    {
+        try { return ReadDiskSizeFromDirectory(InstallationPath(distribution)); }
+        catch (Exception) { return null; }
+    }
+
     internal static void OpenInstallationFolder(Distribution distribution) =>
         OpenWindowsFolder(InstallationPath(distribution));
 
@@ -83,6 +104,17 @@ internal sealed class DistributionAccess(IWslClient client)
             .Select(value => IPAddress.TryParse(value, out var address) ? address : null)
             .OfType<IPAddress>().Where(UsableAddress).ToArray();
         return (addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses.FirstOrDefault())?.ToString();
+    }
+
+    internal async Task<string?> TryReadAddressIfRunning(string name)
+    {
+        var running = await client.RunAsync("--list", "--running", "--quiet").ConfigureAwait(false);
+        if (running.ExitCode != 0 || !Discovery.Lines(running.Output).Contains(name, StringComparer.OrdinalIgnoreCase))
+            return null;
+        var route = await client.RunAsync("--distribution", name, "--exec", "ip", "-4", "route", "get", "1.1.1.1").ConfigureAwait(false);
+        if (route.ExitCode == 0 && RouteAddress(route.Output) is string primary) return primary;
+        var result = await client.RunAsync("--distribution", name, "--exec", "hostname", "-I").ConfigureAwait(false);
+        return result.ExitCode == 0 ? FirstAddress(result.Output) : null;
     }
 
     internal async Task<string> ReadAddress(string name)

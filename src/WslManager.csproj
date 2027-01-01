@@ -9,12 +9,13 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>WslManager</AssemblyName>
+    <AssemblyTitle>WSL Manager</AssemblyTitle>
     <RootNamespace>WslManager</RootNamespace>
-    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <StartupObject>WslManager.Program</StartupObject>
     <ApplicationIcon>UI\WslManager.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="UI\WslManager.ico" />
+    <InternalsVisibleTo Include="WslManager.Tests" />
   </ItemGroup>
 </Project>
