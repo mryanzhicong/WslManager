@@ -61,6 +61,11 @@ internal static class SelfTest
                 distros.RemoveAll(d => string.Equals(d.Name, args[1], StringComparison.OrdinalIgnoreCase));
                 return Task.FromResult(new CommandResult(0, "", ""));
             }
+            if (args[0] == "--manage" && args.Length >= 3 && args[2] == "--compact")
+            {
+                if (running.Contains(args[1])) return Task.FromResult(new CommandResult(1, "", "distribution is running"));
+                return Task.FromResult(new CommandResult(0, "", ""));
+            }
             string output = args switch
             {
                 ["--list", "--quiet"] => string.Join("\r\n", distros.Select(d => d.Name)) + "\r\n",
@@ -263,6 +268,13 @@ internal static class SelfTest
             catch (InvalidOperationException) { wsl1VhdBlocked = true; }
             Check(wsl1VhdBlocked, "block vhdx export for WSL 1");
             Check(DistributionTransfer.BuildImportArguments("d", @"C:\wsl\d", @"C:\bak\a.vhdx").SequenceEqual(new[] { "--import", "d", @"C:\wsl\d", @"C:\bak\a.vhdx", "--vhd" }), "vhd import args");
+            Check(DistributionTransfer.BuildCompactArguments("d", 2).SequenceEqual(new[] { "--manage", "d", "--compact" }), "wsl2 compact args");
+            bool wsl1CompactBlocked = false;
+            try { DistributionTransfer.BuildCompactArguments("Ubuntu 24.04", 1); }
+            catch (InvalidOperationException) { wsl1CompactBlocked = true; }
+            Check(wsl1CompactBlocked, "block compact for WSL 1");
+            Check(DistributionTransfer.FormatCompactSummary(4L * 1024 * 1024 * 1024, 3L * 1024 * 1024 * 1024).Contains("释放 1.00 GB"), "compact summary reports freed space");
+            Check(DistributionTransfer.FormatCompactSummary(2048, 2048).Contains("无可回收空间"), "compact summary when no space freed");
             Check(DistributionTransfer.FormatBytes(2048) == "2.0 KB", "byte formatting");
 
             var transferDiscovery = new Discovery(transferFake);
@@ -292,6 +304,14 @@ internal static class SelfTest
             Check(log.Read("openEuler-Imported").Contains("导入成功"), "import log entry");
 
             transferFake.Launch("openEuler-Imported");
+            int compactCmdStart = transferFake.Commands.Count;
+            await transferEngine.CompactAsync("openEuler-Imported");
+            Check(transferFake.Commands.Skip(compactCmdStart).Any(c => c == "--terminate|openEuler-Imported") &&
+                transferFake.Commands.Skip(compactCmdStart).Any(c => c == "--manage|openEuler-Imported|--compact") &&
+                transferFake.Timeouts[^1] == null, "compact stops running distro first and runs without short timeout");
+            Check(log.Read("openEuler-Imported").Contains("压缩磁盘成功"), "compact log entry");
+
+            transferFake.Launch("openEuler-Imported");
             int deleteCmdStart = transferFake.Commands.Count;
             await transferEngine.DeleteAsync("openEuler-Imported");
             Check(transferFake.Commands.Skip(deleteCmdStart).Any(c => c == "--terminate|openEuler-Imported") &&
@@ -302,7 +322,7 @@ internal static class SelfTest
 
             // Metadata sourced from Directory.Build.props
             Check(AppInfo.Product == "WSL Manager", "product title from metadata");
-            Check(AppInfo.Version == "1.1.0", "version from Directory.Build.props");
+            Check(AppInfo.Version == "1.1.1", "version from Directory.Build.props");
             Check(AppInfo.Copyright.Contains("yanzhicong"), "copyright from Directory.Build.props");
             Check(AppInfo.FormatVersion("v2.3.4+sha256") == "2.3.4", "strip build metadata suffix from version");
             Check(AppInfo.AboutText.Contains("v" + AppInfo.Version) && AppInfo.AboutText.Contains(AppInfo.Copyright), "about summary includes version and copyright");

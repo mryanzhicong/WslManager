@@ -77,6 +77,25 @@ internal static class DistributionTransfer
             : new[] { "--import", name, targetDir, source };
     }
 
+    internal static string[] BuildCompactArguments(string name, int? version)
+    {
+        if (version == 1)
+            throw new InvalidOperationException("WSL 1 发行版没有 VHDX 虚拟磁盘，不支持压缩磁盘。");
+        return new[] { "--manage", name, "--compact" };
+    }
+
+    internal static string FormatCompactSummary(long? beforeBytes, long? afterBytes)
+    {
+        if (beforeBytes is long before && afterBytes is long after)
+        {
+            long saved = before - after;
+            return saved > 0
+                ? $"压缩完成，{FormatBytes(before)} → {FormatBytes(after)}（释放 {FormatBytes(saved)}）"
+                : $"压缩完成，当前占用 {FormatBytes(after)}（无可回收空间）";
+        }
+        return afterBytes is long current ? $"压缩完成，当前占用 {FormatBytes(current)}" : "压缩完成";
+    }
+
     internal static string SuggestInstallRoot(IEnumerable<Distribution> distributions)
     {
         foreach (var distribution in distributions)

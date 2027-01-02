@@ -26,6 +26,7 @@ public partial class Dashboard : Window
         public string NameTooltip => $"点击复制名称（{Name} · {VersionLabel}）";
         public string DiskTooltip => DiskLabel == "—" ? "点击打开安装位置" : $"点击打开安装位置（虚拟磁盘：{DiskLabel}）";
         public bool CanOpenTerminal => CanStop;
+        public bool CanCompact => CanEdit && Item.Version != 1;
         public string StartLabel => TakeOver ? "转为常驻" : "启动";
         public string StartHint => TakeOver
             ? "为正在运行的发行版建立后台常驻会话，将启动方式设为后台常驻，退出管理器时将停止该发行版。"
@@ -414,6 +415,41 @@ public partial class Dashboard : Window
         await ExportDistribution(row.Item);
     }
 
+    private async void RowCompact(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: Row row }) return;
+        Distributions.SelectedItem = row;
+        await CompactDistribution(row.Item);
+    }
+
+    private async Task CompactDistribution(Distribution d)
+    {
+        if (busy.ContainsKey(d.Name) || queryFailed || exitPending || stoppingAll) return;
+        if (d.Version == 1)
+        {
+            Notify($"{d.Name}：WSL 1 发行版没有 VHDX 虚拟磁盘，不支持压缩磁盘。");
+            return;
+        }
+        if (d.State == DistributionState.Running && MessageBox.Show(this,
+            $"压缩磁盘前需要先停止 {d.Name}，这将结束该发行版内正在运行的程序。\n\n确定继续压缩磁盘吗？",
+            "压缩磁盘", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+
+        busy[d.Name] = "压缩中";
+        SetStatus($"{d.Name}：正在压缩虚拟磁盘…");
+        Render();
+        try
+        {
+            if (runtimeTasks.TryGetValue(d.Name, out var sample)) await sample;
+            if (ipTasks.TryGetValue(d.Name, out var ipSample)) await ipSample;
+            if (d.State == DistributionState.Running) { RuntimeFor(d).Reset(); IpFor(d).Reset(); }
+            var (before, after) = await engine.CompactAsync(d.Name);
+            SetStatus($"{d.Name}：{DistributionTransfer.FormatCompactSummary(before, after)}", true);
+        }
+        catch (Exception ex) { Notify($"{d.Name}：压缩磁盘失败：{ex.Message}"); }
+        finally { busy.Remove(d.Name); while (refreshing) await Task.Delay(50); await Refresh(); Render(); }
+    }
+
     private async void RowDelete(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: Row row }) return;
@@ -601,6 +637,9 @@ public partial class Dashboard : Window
             var exportItem = new Forms.ToolStripMenuItem("导出…") { Enabled = row.CanEdit };
             exportItem.Click += (_, _) => Dispatcher.InvokeAsync(async () => { ShowWindow(); await ExportDistribution(d); });
             sub.DropDownItems.Add(exportItem);
+            var compactItem = new Forms.ToolStripMenuItem("压缩磁盘") { Enabled = row.CanCompact };
+            compactItem.Click += (_, _) => Dispatcher.InvokeAsync(async () => { ShowWindow(); await CompactDistribution(d); });
+            sub.DropDownItems.Add(compactItem);
             menu.Items.Add(sub);
         }
         menu.Items.Add(new Forms.ToolStripSeparator());

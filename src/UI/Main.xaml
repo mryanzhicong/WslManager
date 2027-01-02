@@ -369,6 +369,7 @@
                                     <Button.ContextMenu>
                                         <ContextMenu Style="{StaticResource RowMoreMenu}" Placement="Bottom" VerticalOffset="3" DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                             <MenuItem Header="导出…" Style="{StaticResource RowMoreMenuItem}" IsEnabled="{Binding CanEdit}" Click="RowExport"/>
+                                            <MenuItem Header="压缩磁盘" Style="{StaticResource RowMoreMenuItem}" IsEnabled="{Binding CanCompact}" Click="RowCompact"/>
                                             <Separator Margin="6,3">
                                                 <Separator.Template>
                                                     <ControlTemplate TargetType="Separator">

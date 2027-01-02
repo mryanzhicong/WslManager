@@ -160,6 +160,32 @@ internal sealed class Engine(IWslClient client, Discovery discovery, IKeepAlive 
         finally { gate.Release(); }
     }
 
+    internal async Task<(long? BeforeBytes, long? AfterBytes)> CompactAsync(string name, CancellationToken cancellationToken = default)
+    {
+        var gate = locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+        if (!await gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException("该发行版正在执行其他操作。");
+        try
+        {
+            var current = await Find(name).ConfigureAwait(false);
+            string[] arguments = DistributionTransfer.BuildCompactArguments(name, current.Version);
+            long? before = DistributionAccess.TryReadDiskSize(current);
+            log.Write(name, "开始压缩磁盘");
+            if (current.State != DistributionState.Stopped)
+            {
+                await Stop(name).ConfigureAwait(false);
+                started.TryRemove(name, out _);
+            }
+            var result = await client.RunAsync(null, cancellationToken, arguments).ConfigureAwait(false);
+            result.EnsureSuccess();
+            long? after = DistributionAccess.TryReadDiskSize(current);
+            log.Write(name, "压缩磁盘成功：" + DistributionTransfer.FormatCompactSummary(before, after));
+            return (before, after);
+        }
+        catch (Exception ex) { log.Write(name, "压缩磁盘失败：" + ex.Message); throw; }
+        finally { gate.Release(); }
+    }
+
     internal async Task DeleteAsync(string name, CancellationToken cancellationToken = default)
     {
         var gate = locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
